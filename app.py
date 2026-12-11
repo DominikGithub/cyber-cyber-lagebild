@@ -172,7 +172,8 @@ def build_ssh_stats(since):
     """Panels from the SSH journal for the selected range, computed in one pass over the filtered lines."""
     total_failed = 0
     by_ip, by_user, per_hour = Counter(), Counter(), Counter()
-    ip_hour = Counter()  # (ip, hour) -> failed passwords, for the per-IP timelines
+    ip_hour = Counter()  # (ip, hour) -> failed passwords, so hovering an IP can highlight it in the chart
+    ip_user = Counter()  # (ip, user) -> failed passwords, the usernames shown for a hovered IP
     # (user, time bin) -> failed passwords, so hovering a username can highlight it in the chart.
     # Every username is included, so on ranges whose chart bins are days or longer this
     # counts per day instead of per hour, which keeps the response small.
@@ -199,6 +200,8 @@ def build_ssh_stats(since):
             if ip:
                 by_ip[ip.group(1)] += 1
                 ip_hour[ip.group(1), hour] += 1
+                if u:
+                    ip_user[ip.group(1), u.group(1)] += 1
             if u:
                 user_time[u.group(1), line[:10] + "T00" if per_day else hour] += 1
         elif "Accepted " in line:
@@ -212,6 +215,10 @@ def build_ssh_stats(since):
     for (ip, hour), c in ip_hour.items():
         if ip in per_ip:
             per_ip[ip][hour] = c
+    per_ip_user = {ip: Counter() for ip in per_ip}
+    for (ip, user), c in ip_user.items():
+        if ip in per_ip_user:
+            per_ip_user[ip][user] = c
     per_user = {}  # {user: [[time bin, count], ...]} - compact, it covers every username
     for (user, t), c in sorted(user_time.items()):
         per_user.setdefault(user, []).append([t, c])
@@ -224,6 +231,7 @@ def build_ssh_stats(since):
             "accepted": accepted,
             "per_hour": hour_series(per_hour),
             "per_ip_hour": {ip: hour_series(c) for ip, c in per_ip.items()},  # top IPs only
+            "per_ip_user": {ip: top_all(c) for ip, c in per_ip_user.items()},  # top IPs only
             "per_user_time": per_user,
         },
     }
@@ -327,13 +335,6 @@ PAGE = """<!doctype html>
   .hint { font-size:11px; font-weight:400; text-transform:none; letter-spacing:0; color:#5a6070; margin-left:6px; }
   tr.iprow, tr.userrow { cursor:default; outline:none; }
   tr.iprow:hover td, tr.iprow:focus td, tr.userrow:hover td, tr.userrow:focus td { background:rgba(92,156,255,.08); }
-  #ipPopover { position:fixed; display:none; z-index:10; width:340px; max-width:calc(100vw - 24px);
-               box-sizing:border-box; pointer-events:none; background:var(--card); border:1px solid #2a3040;
-               border-radius:10px; padding:12px 14px; box-shadow:0 8px 24px rgba(0,0,0,.45); }
-  .pop-head { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:2px; }
-  .pop-ip { font-weight:600; font-size:14px; font-family:ui-monospace,Menlo,monospace; }
-  .pop-total { color:var(--accent2); font-weight:600; font-size:13px; }
-  .pop-sub { font-size:11px; color:var(--muted); margin-bottom:10px; }
   /* GreyNoise: per-IP check button, replaced by a classification badge */
   /* negative vertical margins: the button must not make its row taller than a badge row */
   .gn-btn { display:inline-flex; align-items:center; justify-content:center; width:18px; height:15px; padding:0;
@@ -353,7 +354,6 @@ PAGE = """<!doctype html>
   .gn-benign    { color:#5fd38d; background:rgba(95,211,141,.14); }
   .gn-unknown   { color:#e5b85c; background:rgba(229,184,92,.14); }
   .gn-notseen   { color:var(--muted); background:#1e2330; }
-  .tchart.mini { flex:none; height:130px; min-height:0; }
   .search { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
   .search input { flex:1; min-width:140px; background:var(--bg); color:var(--text); border:1px solid #242a38;
                   border-radius:6px; padding:6px 10px; font-size:13px; transition:border-color .15s; }
@@ -371,7 +371,7 @@ PAGE = """<!doctype html>
   .tbar { position:relative; width:100%; background:var(--accent); border-radius:4px 4px 0 0;
           transition:filter .1s, opacity .15s; }
   .tcol:hover .tbar { filter:brightness(1.25); }
-  /* hovered username: its share of each bar in blue, bars without it dimmed */
+  /* hovered username or IP: its share of each bar in blue, bars without it dimmed */
   .tchart.hl-user .tcol:not(.hl) .tbar { opacity:.2; }
   .tseg { position:absolute; left:0; right:0; bottom:0; min-height:2px; background:var(--accent2);
           border-radius:inherit; }
@@ -425,7 +425,6 @@ PAGE = """<!doctype html>
 </div>
 <div class="kpis" id="kpis"></div>
 <div class="grid" id="grid"></div>
-<div id="ipPopover" role="tooltip"></div>
 
 <script>
 const REFRESH_SECONDS = 30;
@@ -647,8 +646,8 @@ function renderUserList() {
   const list = document.getElementById('userList');
   const meta = document.getElementById('userSearchMeta');
   if (!list) return;
-  const q = userQuery.trim().toLowerCase();
-  let rows = userRows;
+  const q = ipFilter ? '' : userQuery.trim().toLowerCase();
+  let rows = ipFilter ? ipUsers[ipFilter] || [] : userRows;
   if (q) {
     rows = userRows
       .filter(r => String(r.key).toLowerCase().includes(q))
@@ -657,14 +656,14 @@ function renderUserList() {
   if (userRows.length === 0) {
     list.innerHTML = '<div class="empty">No data</div>';
   } else if (rows.length === 0) {
-    list.innerHTML = '<div class="empty">No usernames match "' + escapeHtml(userQuery.trim()) + '"</div>';
+    list.innerHTML = '<div class="empty">No usernames match "' + escapeHtml(ipFilter || userQuery.trim()) + '"</div>';
   } else {
-    // bars keep the overall scale, so search results stay comparable to the full list
-    list.innerHTML = tableFrom(rows, {max: maxCount(userRows), keyHtml: k => highlightMatch(k, q),
+    // search results keep the overall scale, so they stay comparable to the full list
+    list.innerHTML = tableFrom(rows, {max: maxCount(ipFilter ? rows : userRows), keyHtml: k => highlightMatch(k, q),
       rowAttr: r => ` class="userrow" tabindex="0" data-user="${escapeHtml(r.key)}"`});
   }
-  meta.textContent = q
-    ? `${rows.length} of ${userRows.length} · A–Z`
+  meta.textContent = ipFilter ? `${rows.length} tried from ${ipFilter}`
+    : q ? `${rows.length} of ${userRows.length} · A–Z`
     : `${userRows.length} · most tried first`;
 }
 
@@ -760,24 +759,22 @@ function bucketize(perHour, frame) {
   return buckets;
 }
 
-// mini: fixed-height chart without hover tooltips (used inside the IP popover)
-function columnsHtml(buckets, unit, mini = false) {
+function columnsHtml(buckets, unit) {
   const max = buckets.reduce((m, b) => Math.max(m, b.c), 1);
   const cols = buckets.map(b => {
     const bar = b.c ? `<div class="tbar" style="height:max(2px, ${b.c / max * 100}%)"></div>` : '';
-    const tip = mini ? '' : ` data-tip="${bucketLabel(unit, b.t, false)} — ${b.c} failed"`;
-    return `<div class="tcol" data-c="${b.c}"${tip}>${bar}</div>`;
+    return `<div class="tcol" data-c="${b.c}" data-tip="${bucketLabel(unit, b.t, false)} — ${b.c} failed">${bar}</div>`;
   }).join('');
   const mid = buckets[Math.floor(buckets.length / 2)];
   const axis = [buckets[0], mid, buckets[buckets.length - 1]]
     .map(b => `<span>${bucketLabel(unit, b.t, true)}</span>`).join('');
   return `
-    <div class="tchart${mini ? ' mini' : ''}">
+    <div class="tchart">
       <div class="tplot" style="gap:${buckets.length > 60 ? 1 : 2}px">
-        <span class="tmax">${max}</span>${mini ? '' : '<span class="thl"></span>'}${cols}
+        <span class="tmax">${max}</span><span class="thl"></span>${cols}
       </div>
       <div class="taxis">${axis}</div>
-      ${mini ? '' : '<div class="ttip"></div>'}
+      <div class="ttip"></div>
     </div>`;
 }
 
@@ -789,74 +786,29 @@ function timeChartCard(perHour, frame) {
   return card(title, columnsHtml(buckets, frame.unit), 'wide ssh', src);
 }
 
-// ---- Top source IPs: hover a row for that IP's timeline ----
-let ipTimelines = {}; // ip -> [{hour, count}]
+let ipTimelines = {}; // top IP -> [{hour, count}]
 let chartFrame = null; // frame of the currently displayed data
-let hoveredIpRow = null;
 
-function ipPopoverHtml(ip) {
-  const buckets = bucketize(ipTimelines[ip], chartFrame);
-  const total = buckets.reduce((s, b) => s + b.c, 0);
-  const head = `<div class="pop-head"><span class="pop-ip">${escapeHtml(ip)}</span>
-    <span class="pop-total">${total} failed</span></div>`;
-  if (!total) return head + '<div class="empty">No timeline data in window</div>';
-  const peak = buckets.reduce((p, b) => (b.c > p.c ? b : p), buckets[0]);
-  const active = buckets.filter(b => b.c).length;
-  const unitName = UNIT_NAME[chartFrame.unit];
-  return head
-    + `<div class="pop-sub">per ${unitName} · peak ${bucketLabel(chartFrame.unit, peak.t, false)} (${peak.c})
-       · active in ${active} of ${buckets.length} bins</div>`
-    + columnsHtml(buckets, chartFrame.unit, true);
-}
-
-function showIpPopover(row) {
-  const pop = document.getElementById('ipPopover');
-  if (!row) { pop.style.display = 'none'; hoveredIpRow = null; return; }
-  if (row === hoveredIpRow && pop.style.display === 'block') return;
-  hoveredIpRow = row;
-  pop.innerHTML = ipPopoverHtml(row.dataset.ip);
-  pop.style.display = 'block';
-
-  // place beside the panel (right, else left, else below the row), clamped to the viewport
-  const cardRect = row.closest('.card').getBoundingClientRect();
-  const r = row.getBoundingClientRect();
-  const pw = pop.offsetWidth, ph = pop.offsetHeight, m = 12;
-  let x, y = r.top + r.height / 2 - ph / 2;
-  if (cardRect.right + m + pw <= innerWidth) x = cardRect.right + m;
-  else if (cardRect.left - m - pw >= 0) x = cardRect.left - m - pw;
-  else { x = r.left; y = r.bottom + 6; }
-  pop.style.left = Math.max(m, Math.min(innerWidth - pw - m, x)) + 'px';
-  pop.style.top = Math.max(m, Math.min(innerHeight - ph - m, y)) + 'px';
-}
-
-function setupIpPopover() {
-  const grid = document.getElementById('grid');
-  grid.addEventListener('mouseover', (e) => showIpPopover(e.target.closest('tr.iprow')));
-  grid.addEventListener('mouseleave', () => showIpPopover(null));
-  grid.addEventListener('focusin', (e) => showIpPopover(e.target.closest('tr.iprow')));
-  grid.addEventListener('focusout', () => showIpPopover(null));
-  window.addEventListener('scroll', () => showIpPopover(null), {passive: true});
-}
-
-// ---- Top usernames: hover a row to highlight that username in the time chart ----
+// ---- Hover a username or source IP row to highlight its attempts in the time chart ----
 let userTimes = new Map(); // user -> [[time bin, count], ...] of "Failed password" lines, like the chart
-let hoveredUser = null;
+let ipUsers = {};          // top IP -> [{key: user, count}] of its "Failed password" lines
+let ipFilter = null;       // hovered IP: the username list shows only its usernames
+let hoveredKey = null;
 
-// Bars without attempts for `user` are dimmed; the others get a blue segment for its share.
-function highlightUser(user) {
-  if (user === hoveredUser) return;
-  hoveredUser = user;
-  const chart = document.querySelector('#grid .tchart:not(.mini)');
+// Bars without attempts in `series` are dimmed; the others get a blue segment for its share.
+function highlightChart(key, name, series) {
+  if (key === hoveredKey) return;
+  hoveredKey = key;
+  const chart = document.querySelector('#grid .tchart');
   if (!chart) return;
   const cols = chart.querySelectorAll('.tcol');
   chart.querySelectorAll('.tseg').forEach(el => el.remove());
   cols.forEach(c => c.classList.remove('hl'));
-  chart.classList.toggle('hl-user', user !== null);
+  chart.classList.toggle('hl-user', key !== null);
   const label = chart.querySelector('.thl');
-  if (user === null) { label.textContent = ''; return; }
+  if (key === null) { label.textContent = ''; return; }
 
   // same frame as the chart, so bucket i belongs to column i
-  const series = (userTimes.get(user) || []).map(([hour, count]) => ({hour, count}));
   const buckets = bucketize(series, chartFrame);
   let total = 0, active = 0;
   buckets.forEach((b, i) => {
@@ -872,17 +824,31 @@ function highlightUser(user) {
   });
   // textContent: usernames come from attackers
   label.textContent = total
-    ? `${user} · ${total} failed password${total === 1 ? '' : 's'} · in ${active} of ${buckets.length} bars`
-    : `${user} · no failed passwords in this window`;
+    ? `${name} · ${total} failed password${total === 1 ? '' : 's'} · in ${active} of ${buckets.length} bars`
+    : `${name} · no failed passwords in this window`;
 }
 
-function setupUserHighlight() {
+function hoverRow(row) {
+  const ip = row && row.classList.contains('iprow') ? row.dataset.ip : null;
+  if (ip !== ipFilter) {
+    ipFilter = ip;
+    renderUserList();
+    if (ip) document.getElementById('userList').scrollTop = 0;
+  }
+  if (ip) highlightChart('ip ' + ip, ip, ipTimelines[ip] || []);
+  else if (row) {
+    const user = row.dataset.user;
+    highlightChart('user ' + user, user, (userTimes.get(user) || []).map(([hour, count]) => ({hour, count})));
+  } else highlightChart(null);
+}
+
+function setupRowHover() {
   const grid = document.getElementById('grid');
-  const rowUser = (e) => { const r = e.target.closest('tr.userrow'); return r ? r.dataset.user : null; };
-  grid.addEventListener('mouseover', (e) => highlightUser(rowUser(e)));
-  grid.addEventListener('mouseleave', () => highlightUser(null));
-  grid.addEventListener('focusin', (e) => highlightUser(rowUser(e)));
-  grid.addEventListener('focusout', () => highlightUser(null));
+  const row = (e) => e.target.closest('tr.userrow, tr.iprow');
+  grid.addEventListener('mouseover', (e) => hoverRow(row(e)));
+  grid.addEventListener('mouseleave', () => hoverRow(null));
+  grid.addEventListener('focusin', (e) => hoverRow(row(e)));
+  grid.addEventListener('focusout', () => hoverRow(null));
 }
 
 function setupChartTooltips() {
@@ -983,10 +949,11 @@ function render() {
   // 2. List panels, roughly longest first, so neighbours in a row have similar heights.
   ipTimelines = s ? s.per_ip_hour || {} : {};
   chartFrame = timeFrame(s ? s.per_hour : [], range);
-  showIpPopover(null); // rows are about to be replaced
-  highlightUser(null); // so is the chart
+  ipFilter = null;      // rows are about to be replaced
+  highlightChart(null); // so is the chart
   userRows = s ? s.by_user || [] : [];
   userTimes = new Map(Object.entries(s ? s.per_user_time || {} : {}));
+  ipUsers = s ? s.per_ip_user || {} : {};
 
   let accHtml;
   if (!s) {
@@ -1011,7 +978,7 @@ function render() {
     card('Top source IPs (failed SSH)',
       s ? tableFrom(s.by_ip, {keyHtml: ipKeyHtml,
         rowAttr: r => ` class="iprow" tabindex="0" data-ip="${escapeHtml(r.key)}"`}) : sshPh,
-      'ssh', `SSH · password guessing · <code>journalctl -u ssh</code> · hover a row for its timeline, ${GN_ICON} = GreyNoise lookup`),
+      'ssh', `SSH · password guessing · <code>journalctl -u ssh</code> · hover a row to see it in the chart and its usernames, ${GN_ICON} = GreyNoise lookup`),
     userCardHtml(),
     s ? timeChartCard(s.per_hour, chartFrame)
       : card('Failed SSH attempts over time', sshPh, 'wide ssh', 'SSH · "Failed password" lines · <code>journalctl -u ssh</code>'),
@@ -1087,8 +1054,7 @@ window.addEventListener('resize', () => {
 setupAutoRefreshToggle();
 setupChartTooltips();
 setupUserSearch();
-setupIpPopover();
-setupUserHighlight();
+setupRowHover();
 setupGreyNoise();
 setActiveButton();
 refresh();
